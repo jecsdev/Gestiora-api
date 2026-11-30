@@ -1,0 +1,319 @@
+openapi: 3.1.0
+info:
+  title: Gestiora API
+  version: 1.1.0
+  description: All times are NumericDate in seconds. See ANDROID_INTEGRATION.md for request signing.
+servers:
+  - url: /
+    description: Current Worker origin
+paths:
+  /health:
+    get:
+      operationId: health
+      summary: Check Worker liveness
+      security: []
+      responses:
+        '200':
+          description: Worker status
+          content:
+            application/json:
+              schema: { type: object, required: [v, status], properties: { v: {const: 1}, status: {const: ok} } }
+  /v1/installations/register:
+    post:
+      operationId: registerInstallation
+      summary: Get a challenge or register an installation key
+      description: The challenge action is unauthenticated. Both registration actions require installation proof. Commercial registration also requires Integrity when configured.
+      security:
+        - {}
+        - { installation: [], nonce: [], signature: [] }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: '#/components/schemas/ChallengeRequest'
+                - $ref: '#/components/schemas/RegisterRequest'
+      responses:
+        '200':
+          description: Challenge or installation data
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/Challenge'
+                  - $ref: '#/components/schemas/Installation'
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '4XX': { $ref: '#/components/responses/Error' }
+  /v1/billing/google/verify:
+    post:
+      operationId: verifyPurchase
+      summary: Verify a Google Play subscription
+      security: [{ installation: [], nonce: [], signature: [], integrity: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/VerifyRequest' }
+      responses:
+        '200': { $ref: '#/components/responses/Decision' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '4XX': { $ref: '#/components/responses/Error' }
+  /v1/premium/devices:
+    post:
+      operationId: managePremiumDevices
+      summary: Prepare checkout or manage authorization and recovery
+      description: Integrity is required for every action except list. Restore requires an independent recovery credential and a current Google Play purchase.
+      security:
+        - { installation: [], nonce: [], signature: [], integrity: [] }
+        - { installation: [], nonce: [], signature: [] }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PremiumDeviceRequest' }
+      responses:
+        '200':
+          description: Action result, with a signed grant for restore
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PremiumDeviceResult' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '4XX': { $ref: '#/components/responses/Error' }
+  /v1/premium/refresh:
+    post:
+      operationId: refreshPremium
+      summary: Reconcile and renew an installation entitlement
+      security: [{ installation: [], nonce: [], signature: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, required: [v], properties: { v: {const: 1} } }
+      responses:
+        '200': { $ref: '#/components/responses/Decision' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '4XX': { $ref: '#/components/responses/Error' }
+  /v1/review/activate:
+    post:
+      operationId: activateReview
+      summary: Redeem reviewer access for an installation
+      security: [{ installation: [], nonce: [], signature: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [v, code]
+              properties:
+                v: { const: 1 }
+                code: { type: string, minLength: 24, maxLength: 128, pattern: '^[A-Za-z0-9_-]+$' }
+      responses:
+        '200': { $ref: '#/components/responses/Decision' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '4XX': { $ref: '#/components/responses/Error' }
+  /v1/billing/google/notifications:
+    post:
+      operationId: receivePlayNotification
+      summary: Receive an authenticated Pub/Sub notification
+      security: [{ pubsub: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PubSubPush' }
+      responses:
+        '204': { description: Event persisted or outside scope }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '4XX': { $ref: '#/components/responses/Error' }
+components:
+  securitySchemes:
+    installation: { type: apiKey, in: header, name: X-Gestiora-Installation }
+    nonce: { type: apiKey, in: header, name: X-Gestiora-Nonce }
+    signature: { type: apiKey, in: header, name: X-Gestiora-Signature, description: Per-request ES256 proof }
+    integrity: { type: apiKey, in: header, name: X-Gestiora-Integrity, description: Google Standard Integrity token bound to the request }
+    pubsub: { type: http, scheme: bearer, bearerFormat: Google OIDC JWT }
+  responses:
+    Decision:
+      description: Definitive access decision
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: '#/components/schemas/Verified'
+              - $ref: '#/components/schemas/Rejected'
+    Unavailable:
+      description: Temporary infrastructure or provider failure
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Unavailable' }
+    Error:
+      description: Request error (400 request, 401 authentication, 413 size, 415 content type, 429 rate)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+  schemas:
+    Coordinate: { type: string, pattern: '^[A-Za-z0-9_-]{43}$' }
+    Time: { type: integer, format: int64, minimum: 0 }
+    ChallengeRequest:
+      type: object
+      additionalProperties: false
+      required: [v, action, installationId]
+      properties:
+        v: { const: 1 }
+        action: { const: challenge }
+        installationId: { $ref: '#/components/schemas/Coordinate' }
+    RegisterRequest:
+      type: object
+      additionalProperties: false
+      required: [v, action, publicKey]
+      properties:
+        v: { const: 1 }
+        action: { enum: [register, register_review] }
+        publicKey:
+          type: object
+          additionalProperties: false
+          required: [kty, crv, x, y]
+          properties:
+            kty: { const: EC }
+            crv: { const: P-256 }
+            x: { $ref: '#/components/schemas/Coordinate' }
+            y: { $ref: '#/components/schemas/Coordinate' }
+    Challenge:
+      type: object
+      required: [v, nonce, expiresAt]
+      properties:
+        v: { const: 1 }
+        nonce: { type: string, pattern: '^[A-Za-z0-9_-]{32}$' }
+        expiresAt: { $ref: '#/components/schemas/Time' }
+    Installation:
+      type: object
+      required: [v, installationId]
+      properties:
+        v: { const: 1 }
+        installationId: { $ref: '#/components/schemas/Coordinate' }
+    PremiumDeviceRequest:
+      type: object
+      additionalProperties: false
+      required: [v, action]
+      properties:
+        v: { const: 1 }
+        action: { enum: [prepare, list, pair, rotate_code, revoke_code, revoke_device, restore] }
+        operationId: { type: string, pattern: '^[A-Za-z0-9_-]{32}$' }
+        targetInstallation: { $ref: '#/components/schemas/Coordinate' }
+        replaceInstallation: { $ref: '#/components/schemas/Coordinate' }
+        purchaseToken: { type: string, minLength: 1, maxLength: 2048, pattern: '^[!-~]+$' }
+        authorization:
+          oneOf:
+            - type: object
+              additionalProperties: false
+              required: [type, challenge]
+              properties:
+                type: { const: pairing }
+                challenge: { $ref: '#/components/schemas/Coordinate' }
+            - type: object
+              additionalProperties: false
+              required: [type, code]
+              properties:
+                type: { const: code }
+                code: { $ref: '#/components/schemas/Coordinate' }
+      oneOf:
+        - properties:
+            action: { enum: [prepare, list] }
+          maxProperties: 2
+        - properties:
+            action: { const: pair }
+          required: [targetInstallation, operationId]
+          maxProperties: 4
+        - properties:
+            action: { enum: [rotate_code, revoke_code] }
+          required: [operationId]
+          maxProperties: 3
+        - properties:
+            action: { const: revoke_device }
+          required: [targetInstallation]
+          maxProperties: 3
+        - properties:
+            action: { const: restore }
+            targetInstallation: false
+          required: [operationId, authorization, purchaseToken]
+    PremiumDeviceResult:
+      type: object
+      required: [v]
+      properties:
+        v: { const: 1 }
+        playAccountBinding: { type: string, pattern: '^[A-Za-z0-9_-]{32}([A-Za-z0-9_-]{11})?$' }
+        status: { const: ok }
+        challenge: { $ref: '#/components/schemas/Coordinate' }
+        recoveryCode: { $ref: '#/components/schemas/Coordinate' }
+        expiresAt: { $ref: '#/components/schemas/Time' }
+        result: { const: Verified }
+        entitlement: { type: string, description: Compact JWS ES256 }
+        devices:
+          type: array
+          items:
+            type: object
+            required: [installationId, authorizedAt]
+            properties:
+              installationId: { $ref: '#/components/schemas/Coordinate' }
+              authorizedAt: { $ref: '#/components/schemas/Time' }
+      oneOf:
+        - required: [playAccountBinding]
+        - required: [devices]
+        - required: [challenge, expiresAt]
+        - required: [status]
+        - required: [result, entitlement, expiresAt]
+    VerifyRequest:
+      type: object
+      additionalProperties: false
+      required: [v, productId, purchaseToken]
+      properties:
+        v: { const: 1 }
+        productId: { type: string, minLength: 1, maxLength: 128 }
+        purchaseToken: { type: string, minLength: 1, maxLength: 2048, pattern: '^[!-~]+$' }
+    Verified:
+      type: object
+      required: [v, result, entitlement, expiresAt]
+      properties:
+        v: { const: 1 }
+        result: { const: Verified }
+        entitlement: { type: string, description: Compact JWS ES256 }
+        expiresAt: { $ref: '#/components/schemas/Time' }
+    Rejected:
+      type: object
+      required: [v, result, code]
+      properties:
+        v: { const: 1 }
+        result: { const: Rejected }
+        code:
+          enum: [product_or_plan, subscription_inactive, test_purchase, commercial_disabled, purchase_not_found, purchase_replaced, purchase_binding, no_entitlement, review_unavailable]
+    Unavailable:
+      type: object
+      required: [v, result, code, requestId]
+      properties:
+        v: { const: 1 }
+        result: { const: Unavailable }
+        code: { type: string }
+        requestId: { type: string, format: uuid }
+    Error:
+      type: object
+      required: [v, error, requestId]
+      properties:
+        v: { const: 1 }
+        error: { type: string }
+        requestId: { type: string, format: uuid }
+    PubSubPush:
+      type: object
+      required: [subscription, message]
+      properties:
+        subscription: { type: string, minLength: 1, maxLength: 512 }
+        message:
+          type: object
+          required: [messageId, data]
+          properties:
+            messageId: { type: string, pattern: '^\d{1,40}$' }
+            data: { type: string, minLength: 1, maxLength: 12000, contentEncoding: base64 }
