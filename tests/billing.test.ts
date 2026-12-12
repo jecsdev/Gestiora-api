@@ -62,6 +62,14 @@ describe("Play subscription decisions", () => {
     expect((await boundedFetch(fetcher, "https://fixture.invalid", {}, true)).status).toBe(200);
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
+  it("blocks provider redirects in the Workers-compatible manual mode", async () => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, {
+      status: 307, headers: { location: "https://redirect.invalid" },
+    }));
+    await expect(boundedFetch(fetcher, "https://fixture.invalid")).rejects.toThrow("provider_timeout");
+    expect(fetcher).toHaveBeenCalledExactlyOnceWith("https://fixture.invalid",
+      expect.objectContaining({ redirect: "manual" }));
+  });
   it("caches scoped OAuth and distinguishes unknown tokens from provider failures", async () => {
     const rsa = await crypto.subtle.generateKey({ name: "RSASSA-PKCS1-v1_5", modulusLength: 2048,
       publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, true, ["sign", "verify"]) as CryptoKeyPair;

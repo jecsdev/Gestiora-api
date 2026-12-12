@@ -45,6 +45,36 @@ describe("Standard Integrity", () => {
       .toBe("Ua2ULVj6Z6DG-K2_8yI8HPvuV1UCaYDEA_vNzB68BB4");
   });
 
+  it.each([
+    { stage: "oauth", oauthStatus: 401, decodeStatus: 200, diagnostic: true, upstreamStatus: 401 },
+    { stage: "decode", oauthStatus: 200, decodeStatus: 403, diagnostic: true, upstreamStatus: 403 },
+    { stage: "parse", oauthStatus: 200, decodeStatus: 200, diagnostic: true, upstreamStatus: 200 },
+    { stage: "parse", oauthStatus: 200, decodeStatus: 200, diagnostic: false, upstreamStatus: 200 },
+  ])("reports only safe metadata for $stage when enabled ($diagnostic)", async ({
+    stage, oauthStatus, decodeStatus, diagnostic, upstreamStatus,
+  }) => {
+    const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const secret = JSON.stringify({
+      client_email: "fixture@example.com", private_key: privateKey.export({ format: "pem", type: "pkcs8" }),
+    });
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ access_token: "fixture", expires_in: 3600 }, { status: oauthStatus }))
+      .mockResolvedValueOnce(Response.json({ invalid: "sensitive fixture" }, { status: decodeStatus }));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const adapter = new GoogleIntegrity(secret, policy, () => now, fetcher, 2200, diagnostic);
+      await expect(adapter.verify("fixture-token", expected)).rejects.toMatchObject({
+        status: 503, code: "integrity_unavailable",
+      });
+      expect(warn.mock.calls).toEqual(diagnostic
+        ? [[JSON.stringify({ event: "play_integrity_unavailable", stage, upstreamStatus })]]
+        : []);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+
   it("uses scoped OAuth, handles quota as unavailable and avoids replaying a decode", async () => {
     const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
     const secret = JSON.stringify({ client_email: "fixture@example.com", private_key: privateKey.export({ format: "pem", type: "pkcs8" }) });

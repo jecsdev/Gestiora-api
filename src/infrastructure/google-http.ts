@@ -8,13 +8,23 @@ const oauthUrl = "https://oauth2.googleapis.com/token";
 export async function boundedFetch(fetcher: typeof fetch, url: string, init: RequestInit = {}, retry = false, timeout = 2200) {
   for (let attempt = 0; ; attempt++) {
     try {
-      const res = await fetcher(url, { ...init, redirect: "error", signal: AbortSignal.timeout(timeout) });
+      const res = await fetcher(url, { ...init, redirect: "manual", signal: AbortSignal.timeout(timeout) });
+      if ([301, 302, 303, 307, 308].includes(res.status)) {
+        await res.body?.cancel();
+        throw new Error("provider_redirect");
+      }
       if (!retry || attempt || res.headers.has("retry-after") || (res.status !== 429 && res.status < 500)) return res;
       await res.body?.cancel();
     } catch {
       if (!retry || attempt) throw new Error("provider_timeout");
     }
     await new Promise(resolve => setTimeout(resolve, 125 + Math.random() * 125));
+  }
+}
+
+export class GoogleOAuthResponseError extends Error {
+  constructor(readonly status: number) {
+    super("provider_credentials");
   }
 }
 
@@ -49,7 +59,7 @@ export class GoogleOAuth {
     }, true, this.timeout);
     if (!res.ok) {
       await res.body?.cancel();
-      throw new Error("provider_credentials");
+      throw new GoogleOAuthResponseError(res.status);
     }
     const body = oauth.parse(await res.json());
     this.token = { value: body.access_token, expiry: now + body.expires_in };

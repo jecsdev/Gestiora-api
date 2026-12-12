@@ -110,7 +110,7 @@ function compose(env: Env): Services {
       minimumVersion: cfg.PLAY_INTEGRITY_MIN_VERSION,
       maxAgeSeconds: cfg.PLAY_INTEGRITY_MAX_AGE_SECONDS,
       requireDeviceIntegrity: cfg.PLAY_INTEGRITY_REQUIRE_DEVICE === "true",
-    }, nowSeconds, fetch, cfg.GOOGLE_TIMEOUT_MS) : undefined;
+    }, nowSeconds, fetch, cfg.GOOGLE_TIMEOUT_MS, cfg.APP_ENV === "sandbox") : undefined;
   const auth = cfg.PUBSUB_PUSH_EMAIL && cfg.PUBSUB_PUSH_AUDIENCE ? new PubSubAuth(cfg.PUBSUB_PUSH_EMAIL, cfg.PUBSUB_PUSH_AUDIENCE) : undefined;
   const migration = cfg.CRYPTO_ROTATION_ID ? new KeyMigration(env.DB, protection, cfg.CRYPTO_ROTATION_ID) : undefined;
   const services: Services = {

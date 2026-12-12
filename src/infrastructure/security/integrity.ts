@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { ApiError } from "../../application/ports";
 import { PACKAGE } from "../../domain/premium";
-import { GoogleOAuth, boundedFetch } from "../google-http";
+import { GoogleOAuth, GoogleOAuthResponseError, boundedFetch } from "../google-http";
 import { digest } from "./crypto";
 
 export interface IntegrityPolicy {
@@ -60,7 +60,7 @@ export class GoogleIntegrity {
 
   constructor(secret: string, private readonly policy: IntegrityPolicy,
     private readonly now: () => number, private readonly fetcher: typeof fetch = fetch,
-    private readonly timeout = 2200) {
+    private readonly timeout = 2200, private readonly logUnavailable = false) {
     this.oauth = new GoogleOAuth(secret, "https://www.googleapis.com/auth/playintegrity", fetcher, timeout);
   }
 
@@ -68,26 +68,37 @@ export class GoogleIntegrity {
     if (!token || token.length > 12000 || !/^[A-Za-z0-9._~=-]+$/.test(token)) {
       throw new ApiError(403, "integrity_required");
     }
-    let input: unknown;
+    let stage: "oauth" | "decode" | "parse" = "oauth";
+    let upstreamStatus: number | undefined;
     try {
+      const bearer = await this.oauth.authorize();
+      stage = "decode";
       const response = await boundedFetch(this.fetcher,
         `https://playintegrity.googleapis.com/v1/${PACKAGE}:decodeIntegrityToken`,
         {
           method: "POST",
-          headers: { authorization: "Bearer " + await this.oauth.authorize(), "content-type": "application/json" },
+          headers: { authorization: "Bearer " + bearer, "content-type": "application/json" },
           body: JSON.stringify({ integrity_token: token }),
         }, false, this.timeout);
+      upstreamStatus = response.status;
       if (!response.ok) {
         if (response.status === 401) this.oauth.invalidate();
         await response.body?.cancel();
         if (response.status === 400) throw new ApiError(403, "integrity_denied");
         throw new Error("decode_failed");
       }
-      input = await response.json();
+      stage = "parse";
+      const input: unknown = await response.json();
+      evaluateIntegrity(input, expected, this.now(), this.policy);
     } catch (error) {
+      if (this.logUnavailable && (!(error instanceof ApiError) || error.code === "integrity_unavailable")) {
+        console.warn(JSON.stringify({
+          event: "play_integrity_unavailable", stage,
+          upstreamStatus: error instanceof GoogleOAuthResponseError ? error.status : upstreamStatus,
+        }));
+      }
       if (error instanceof ApiError) throw error;
       throw new ApiError(503, "integrity_unavailable");
     }
-    evaluateIntegrity(input, expected, this.now(), this.policy);
   }
 }
