@@ -60,20 +60,122 @@ describe("Standard Integrity", () => {
     const fetcher = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(Response.json({ access_token: "fixture", expires_in: 3600 }, { status: oauthStatus }))
       .mockResolvedValueOnce(Response.json({ invalid: "sensitive fixture" }, { status: decodeStatus }));
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
       const adapter = new GoogleIntegrity(secret, policy, () => now, fetcher, 2200, diagnostic);
       await expect(adapter.verify("fixture-token", expected)).rejects.toMatchObject({
         status: 503, code: "integrity_unavailable",
       });
+      const reason = stage === "parse" ? "schema" : "http";
+      expect(info.mock.calls).toHaveLength(diagnostic ? (stage === "oauth" ? 1 : stage === "decode" ? 2 : 3) : 0);
       expect(warn.mock.calls).toEqual(diagnostic
-        ? [[JSON.stringify({ event: "play_integrity_unavailable", stage, upstreamStatus })]]
+        ? [[JSON.stringify({ event: "play_integrity_unavailable", stage, reason, upstreamStatus })]]
         : []);
     } finally {
+      info.mockRestore();
       warn.mockRestore();
     }
   });
 
+
+  it("counts distinct normalized certificates on denial only when diagnostics are enabled", async () => {
+    const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const secret = JSON.stringify({ client_email: "fixture@example.com", private_key: privateKey.export({ format: "pem", type: "pkcs8" }) });
+    const absent = response();
+    Reflect.deleteProperty(absent.tokenPayloadExternal.appIntegrity, "certificateSha256Digest");
+    const mixed = response();
+    mixed.tokenPayloadExternal.appIntegrity.certificateSha256Digest = [certificate, certificate + "=", "other"];
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      for (const enabled of [false, true]) {
+        const fetcher = vi.fn<typeof fetch>()
+          .mockResolvedValueOnce(Response.json({ access_token: "fixture", expires_in: 3600 }))
+          .mockResolvedValueOnce(Response.json(absent))
+          .mockResolvedValueOnce(Response.json(mixed));
+        const adapter = new GoogleIntegrity(secret, { ...policy, certificates: [certificate, certificate, "second"] },
+          () => now, fetcher, 2200, enabled);
+        for (const id of ["absent", "mixed"]) {
+          await expect(adapter.verify("private-token", expected, id)).rejects.toMatchObject({ status: 403, code: "integrity_denied" });
+        }
+        if (!enabled) {
+          expect(info).not.toHaveBeenCalled();
+          expect(warn).not.toHaveBeenCalled();
+        }
+      }
+      const rows = info.mock.calls.map(([line]) => JSON.parse(line));
+      expect(rows.filter(row => row.event === "play_integrity_certificates")).toEqual([
+        { event: "play_integrity_certificates", requestId: "absent", receivedCount: 0, configuredCount: 2, matchedCount: 0 },
+        { event: "play_integrity_certificates", requestId: "mixed", receivedCount: 2, configuredCount: 2, matchedCount: 1 },
+      ]);
+    } finally {
+      info.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
+  it("keeps concurrent decisions isolated and omits sensitive values", async () => {
+    const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const secret = JSON.stringify({ client_email: "fixture@example.com", private_key: privateKey.export({ format: "pem", type: "pkcs8" }) });
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ access_token: "private", expires_in: 3600 }))
+      .mockResolvedValueOnce(Response.json(response()))
+      .mockResolvedValueOnce(Response.json(response()))
+      .mockResolvedValueOnce(new Response("private", { status: 400 }));
+    const adapter = new GoogleIntegrity(secret, policy, () => now, fetcher, 2200, true);
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await Promise.all([
+        adapter.verify("private-token", expected, "one"),
+        expect(adapter.verify("private-token-two", "wrong", "two")).rejects.toMatchObject({ status: 403 }),
+      ]);
+      await expect(adapter.verify("private-token-three", expected, "three")).rejects.toMatchObject({ status: 403 });
+      await expect(adapter.verify(undefined, expected, "four")).rejects.toThrow("integrity_required");
+      expect(fetcher).toHaveBeenCalledTimes(4);
+      expect(warn.mock.calls.map(([line]) => JSON.parse(line))).toEqual([
+        { event: "play_integrity_denied", requestId: "two", stage: "verdict", reason: "request_hash", upstreamStatus: 200 },
+        { event: "play_integrity_denied", requestId: "three", stage: "decode", reason: "decode_rejected", upstreamStatus: 400 },
+        { event: "play_integrity_denied", requestId: "four", stage: "token", reason: "missing" },
+      ]);
+      const rows = info.mock.calls.map(([line]) => JSON.parse(line));
+      const oauth = [{ stage: "oauth", outcome: "start" }, { stage: "oauth", outcome: "ok" }];
+      const decode = { stage: "decode", outcome: "ok", upstreamStatus: 200 };
+      expect(rows).toHaveLength(10);
+      expect(rows.filter(row => row.event === "play_integrity_certificates")).toEqual([{
+        event: "play_integrity_certificates", requestId: "one", receivedCount: 1, configuredCount: 1, matchedCount: 1,
+      }]);
+      for (const requestId of ["one", "two", "three"]) {
+        const steps = [...oauth, ...(requestId !== "three" ? [decode] : []),
+          ...(requestId === "one" ? [{ stage: "verdict", outcome: "ok" }] : [])];
+        expect(rows.filter(row => row.requestId === requestId && row.event === "play_integrity_progress")).toEqual(
+          steps.map(step => ({ event: "play_integrity_progress", requestId, ...step })));
+      }
+    } finally {
+      info.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
+  it("reports an OAuth transport failure without logging exception details", async () => {
+    const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const secret = JSON.stringify({ client_email: "fixture@example.com", private_key: privateKey.export({ format: "pem", type: "pkcs8" }) });
+    const fetcher = vi.fn<typeof fetch>().mockRejectedValue(new TypeError("private"));
+    const adapter = new GoogleIntegrity(secret, policy, () => now, fetcher, 2200, true);
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await expect(adapter.verify("private", expected, "one")).rejects.toMatchObject({ status: 503 });
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      expect(warn.mock.calls).toEqual([[JSON.stringify({
+        event: "play_integrity_unavailable", requestId: "one", stage: "oauth", reason: "transport",
+      })]]);
+    } finally {
+      info.mockRestore();
+      warn.mockRestore();
+    }
+  });
 
   it("uses scoped OAuth, handles quota as unavailable and avoids replaying a decode", async () => {
     const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });

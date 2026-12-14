@@ -5,25 +5,35 @@ const service = z.object({ client_email: z.email(), private_key: z.string() });
 const oauth = z.object({ access_token: z.string().min(1), expires_in: z.number().int().positive() });
 const oauthUrl = "https://oauth2.googleapis.com/token";
 
+export class GoogleFetchError extends Error {
+  constructor(readonly reason: "redirect" | "timeout" | "transport", readonly status?: number) {
+    super("provider_timeout");
+  }
+}
+
 export async function boundedFetch(fetcher: typeof fetch, url: string, init: RequestInit = {}, retry = false, timeout = 2200) {
   for (let attempt = 0; ; attempt++) {
+    const signal = AbortSignal.timeout(timeout);
     try {
-      const res = await fetcher(url, { ...init, redirect: "manual", signal: AbortSignal.timeout(timeout) });
+      const res = await fetcher(url, { ...init, redirect: "manual", signal });
       if ([301, 302, 303, 307, 308].includes(res.status)) {
         await res.body?.cancel();
-        throw new Error("provider_redirect");
+        throw new GoogleFetchError("redirect", res.status);
       }
       if (!retry || attempt || res.headers.has("retry-after") || (res.status !== 429 && res.status < 500)) return res;
       await res.body?.cancel();
-    } catch {
-      if (!retry || attempt) throw new Error("provider_timeout");
+    } catch (error) {
+      if (!retry || attempt) {
+        if (error instanceof GoogleFetchError) throw error;
+        throw new GoogleFetchError(signal.aborted ? "timeout" : "transport");
+      }
     }
     await new Promise(resolve => setTimeout(resolve, 125 + Math.random() * 125));
   }
 }
 
 export class GoogleOAuthResponseError extends Error {
-  constructor(readonly status: number) {
+  constructor(readonly status: number, readonly reason: "http" | "oauth_response" = "http") {
     super("provider_credentials");
   }
 }
@@ -61,7 +71,12 @@ export class GoogleOAuth {
       await res.body?.cancel();
       throw new GoogleOAuthResponseError(res.status);
     }
-    const body = oauth.parse(await res.json());
+    let body: z.infer<typeof oauth>;
+    try {
+      body = oauth.parse(await res.json());
+    } catch {
+      throw new GoogleOAuthResponseError(res.status, "oauth_response");
+    }
     this.token = { value: body.access_token, expiry: now + body.expires_in };
     return this.token.value;
   }

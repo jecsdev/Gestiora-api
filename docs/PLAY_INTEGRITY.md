@@ -52,3 +52,15 @@ El ejemplo usa java.util.Base64. Usar un encoder compatible con el minSdk o la A
 Requerir veredicto al registrar para Premium, preparar checkout, verificar la compra, restaurar, emparejar, transferir, revocar y cambiar el código. El listado y refresh usan firma de instalación. El refresh solo emite cuando se mantiene autorización comercial y Play confirma vigencia. Los flujos clínicos, bibliotecas, uso offline y acceso de revisión no dependen de Integrity. El registro de revisión tampoco habilita una operación comercial sin Integrity.
 
 Google publica 10.000 preparaciones/solicitudes según su métrica y 10.000 decodificaciones diarias por defecto. Preparar y reutilizar el proveedor Standard Android, generar un token por operación y pedir refresh según la ventana del grant, no en cada pantalla. El Worker cachea el access token OAuth por aislado y usa timeout configurable. Un 403 indica que falta la evidencia o fue rechazada. Un timeout, cuota, OAuth fallido o payload inesperado devuelve 503. No reenviar el mismo token Standard a Google ante/tras un timeout. Validación real con dispositivos y AAB queda pendiente.
+
+## Diagnóstico de sandbox
+
+Con `APP_ENV=sandbox`, filtrar los eventos de aplicación por `requestId` (UUID generado por el Worker y devuelto en `x-request-id`). El desafío y la operación firmada son peticiones distintas con UUID distintos. En Cloudflare, incluir los niveles info y warn.
+
+- `play_integrity_request` registra el estado HTTP final de los POST a registro, dispositivos y verificación de compra. Solo incluye la acción si pasó el esquema. Un desafío 200 por sí solo deja pendiente comprobar si llegó la operación firmada.
+- `play_integrity_progress` marca el inicio y éxito de OAuth, la respuesta HTTP satisfactoria de decode y el veredicto aceptado. OAuth puede reutilizar una autorización en caché o en curso.
+- `play_integrity_certificates` cuenta huellas distintas tras normalizarlas. `receivedCount` indica cuántas envió Google (0 si faltan), `configuredCount` cuántas admite el Worker y `matchedCount` cuántas coinciden. Se emite solo al llegar a la comprobación de firma. Se exige al menos una huella y que todas coincidan.
+- `play_integrity_denied` identifica un 403 por token ausente o mal formado, un 400 de decode o la primera comprobación fallida del veredicto.
+- `play_integrity_unavailable` identifica el 503 por etapa. En OAuth, `oauth_local` agrupa preparación y firma, `transport` indica fallo de transporte, `timeout` señala una señal de tiempo agotado, `redirect` una redirección bloqueada, `http` una respuesta de error y `oauth_response` una respuesta exitosa ilegible o inválida. Se informa el último intento. En parse, `response_body` indica fallo de lectura y `schema` una estructura inesperada.
+
+`upstreamStatus` corresponde al proveedor cuando se conoce. El estado de salida del Worker figura en `play_integrity_request`. Los eventos omiten cuerpos, cabeceras, tokens, hashes, identificadores de instalación y mensajes de excepción.

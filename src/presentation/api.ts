@@ -18,10 +18,15 @@ export interface Services {
   now: () => number;
   recovery?: RecoveryService;
   migration?: { step(): Promise<void> };
-  integrity?: { verify(token: string | undefined, expected: string): Promise<void> };
+  integrity?: { verify(token: string | undefined, expected: string, requestId: string): Promise<void> };
 }
 
-type ApiEnv = { Bindings: Record<string, unknown>; Variables: { requestId: string } };
+type Action = z.infer<typeof schema.registration>["action"] | z.infer<typeof schema.premiumDevice>["action"] | "verify";
+type ApiEnv = {
+  Bindings: { bindings?: { APP_ENV: string } };
+  Variables: { requestId: string; action?: Action };
+};
+const diagnosticPaths = new Set(["/v1/installations/register", "/v1/premium/devices", "/v1/billing/google/verify"]);
 type ApiContext = Context<ApiEnv>;
 const maxBody = 16_384;
 const hour = (now: number) => Math.floor(now / 3600) * 3600;
@@ -87,7 +92,8 @@ async function authenticate(c: ApiContext, services: Services, body: Uint8Array<
   if (!await services.store.consumeChallenge(nonce, installationId, now)) throw denied;
   await services.store.limit("installation:" + installationId, hour(now), 60);
   if (requireIntegrity && services.integrity) {
-    await services.integrity.verify(c.req.header("x-gestiora-integrity"), await integrityHash(c.req.path, installationId, nonce, bodyHash));
+    const expected = await integrityHash(c.req.path, installationId, nonce, bodyHash);
+    await services.integrity.verify(c.req.header("x-gestiora-integrity"), expected, c.get("requestId"));
   }
   return installation;
 }
@@ -107,6 +113,11 @@ export function buildApi(resolve: (c: ApiContext) => Services) {
     c.header("x-request-id", requestId);
     c.header("cache-control", "no-store");
     await next();
+    if (c.env?.bindings?.APP_ENV === "sandbox" && c.req.method === "POST" && diagnosticPaths.has(c.req.path)) {
+      console.info(JSON.stringify({
+        event: "play_integrity_request", requestId, path: c.req.path, action: c.get("action"), status: c.res.status,
+      }));
+    }
   });
   app.get("/health", c => c.json({ v: 1, status: "ok" }));
   app.notFound(c => c.json({ v: 1, error: "not_found", requestId: c.get("requestId") }, 404));
@@ -125,6 +136,7 @@ export function buildApi(resolve: (c: ApiContext) => Services) {
     await ipLimit(c, services, "register", 150);
     const body = await readBody(c);
     const request = parse(schema.registration, body.value);
+    c.set("action", request.action);
     const now = services.now();
     if (request.action === "challenge") {
       const nonce = randomId();
@@ -145,6 +157,7 @@ export function buildApi(resolve: (c: ApiContext) => Services) {
     await ipLimit(c, services, "verify", 120);
     const body = await readBody(c);
     const request = parse(schema.verify, body.value);
+    c.set("action", "verify");
     services.premium.requireBilling();
     const installation = await authenticate(c, services, body.bytes, undefined, true);
     return c.json(await services.premium.verify(installation, request.productId, request.purchaseToken));
@@ -157,6 +170,7 @@ export function buildApi(resolve: (c: ApiContext) => Services) {
     await ipLimit(c, services, "devices", 45);
     const body = await readBody(c);
     const request = parse(schema.premiumDevice, body.value);
+    c.set("action", request.action);
     const installation = await authenticate(c, services, body.bytes, undefined, request.action !== "list");
     if (request.action === "restore") await services.store.limit("restore:" + installation.id, hour(services.now()), 8);
     const fingerprint = b64(new Uint8Array(await crypto.subtle.digest("SHA-256", body.bytes)));
