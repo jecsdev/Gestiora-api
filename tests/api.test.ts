@@ -53,14 +53,14 @@ function build(mode: "commercial" | "license_test" | "disabled" = "commercial", 
 type App = ReturnType<typeof build>["app"];
 type Post = Awaited<ReturnType<typeof client>>["post"];
 
-async function client(app: App, address: string, review = false) {
+async function client(app: App, address: string, review = false, environment = "production") {
   const keys = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]) as CryptoKeyPair;
   const { x, y } = await crypto.subtle.exportKey("jwk", keys.publicKey) as JsonWebKey;
   const id = await digest(JSON.stringify({ crv: "P-256", kty: "EC", x, y }));
   const registration = "/v1/installations/register";
   const request = (path: string, body: string, extra: Record<string, string> = {}) => app.request(path, {
     method: "POST", headers: { "content-type": "application/json", "cf-connecting-ip": address, ...extra }, body,
-  });
+  }, { bindings: { APP_ENV: environment } });
   async function challenge() {
     const res = await request(registration, JSON.stringify({ v: 1, action: "challenge", installationId: id }));
     expect(res.status).toBe(200);
@@ -233,6 +233,37 @@ const prepare = async (device: TestDevice) => (await (await command(device, "pre
 const codeFor = async (device: TestDevice) =>
   (await (await command(device, "rotate_code", { operationId: randomId() })).json() as { recoveryCode: string }).recoveryCode;
 const shape = (body: unknown) => body as { result?: string; recoveryCode?: string; challenge?: string; code?: string };
+
+it.each(["sandbox", "production"])("correlates validated requests only in sandbox (%s)", async environment => {
+  const { app, checkIntegrity } = phase2();
+  const info = vi.spyOn(console, "info").mockImplementation(() => {});
+  try {
+    const device = await client(app, "192.0.2.110", false, environment);
+    const denied = await device.post(devicesPath, { action: "prepare" }, { denyIntegrity: true });
+    const requestId = denied.headers.get("x-request-id");
+    expect(denied.status).toBe(403);
+    expect(await denied.json()).toEqual({ v: 1, error: "integrity_denied", requestId });
+    expect(checkIntegrity).toHaveBeenLastCalledWith("incorrect", expect.any(String), requestId);
+    await device.post(devicesPath, { action: "unsafe-input" });
+    if (environment === "production") {
+      expect(info).not.toHaveBeenCalled();
+      return;
+    }
+    const rows = info.mock.calls.map(([line]) => JSON.parse(line));
+    const registration = "/v1/installations/register";
+    const row = (path: string, status: number, action?: string) => ({
+      event: "play_integrity_request", requestId: expect.any(String), path, status, ...(action && { action }),
+    });
+    expect(rows).toEqual([
+      row(registration, 200, "challenge"), row(registration, 200, "register"),
+      row(registration, 200, "challenge"), { ...row(devicesPath, 403, "prepare"), requestId },
+      row(registration, 200, "challenge"), row(devicesPath, 400),
+    ]);
+    expect(new Set(rows.map(r => r.requestId)).size).toBe(rows.length);
+  } finally {
+    info.mockRestore();
+  }
+});
 
 it("does not prepare a commercial holder at registration and requires bound Integrity for checkout", async () => {
   const { app, checkIntegrity } = phase2();

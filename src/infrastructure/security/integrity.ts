@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { ApiError } from "../../application/ports";
 import { PACKAGE } from "../../domain/premium";
-import { GoogleOAuth, GoogleOAuthResponseError, boundedFetch } from "../google-http";
+import { GoogleFetchError, GoogleOAuth, GoogleOAuthResponseError, boundedFetch } from "../google-http";
 import { digest } from "./crypto";
 
 export interface IntegrityPolicy {
@@ -35,23 +35,47 @@ function normalizeDigest(value: string) {
   return value.replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
 }
 
-export function evaluateIntegrity(input: unknown, expected: string, now: number, policy: IntegrityPolicy) {
+type Denial = "request_package" | "request_hash" | "timestamp" | "recognition" | "app_package"
+  | "certificate" | "version" | "license" | "device" | "decode_rejected";
+
+class IntegrityDenied extends ApiError {
+  constructor(readonly reason: Denial) {
+    super(403, "integrity_denied");
+  }
+}
+
+type CertificateCounts = { receivedCount: number; configuredCount: number; matchedCount: number };
+
+export function evaluateIntegrity(input: unknown, expected: string, now: number, policy: IntegrityPolicy,
+  reportCertificates?: (counts: CertificateCounts) => void) {
   const parsed = verdict.safeParse(input);
   if (!parsed.success) throw new ApiError(503, "integrity_unavailable");
   const { requestDetails: request, appIntegrity: app, accountDetails: account, deviceIntegrity: device } =
     parsed.data.tokenPayloadExternal;
   const certificates = new Set(policy.certificates.map(normalizeDigest));
-  if (request.requestPackageName !== PACKAGE || request.requestHash !== expected ||
-      !Number.isSafeInteger(request.timestampMillis) ||
+  if (request.requestPackageName !== PACKAGE) throw new IntegrityDenied("request_package");
+  if (request.requestHash !== expected) throw new IntegrityDenied("request_hash");
+  if (!Number.isSafeInteger(request.timestampMillis) ||
       request.timestampMillis > now * 1000 + 30_000 ||
-      request.timestampMillis < (now - policy.maxAgeSeconds) * 1000 ||
-      app.appRecognitionVerdict !== "PLAY_RECOGNIZED" || app.packageName !== PACKAGE ||
-      !app.certificateSha256Digest?.length ||
-      !app.certificateSha256Digest.every(cert => certificates.has(normalizeDigest(cert))) ||
-      !Number.isSafeInteger(app.versionCode) || app.versionCode! < policy.minimumVersion ||
-      account.appLicensingVerdict !== "LICENSED" ||
-      (policy.requireDeviceIntegrity && !device?.deviceRecognitionVerdict?.includes("MEETS_DEVICE_INTEGRITY"))) {
-    throw new ApiError(403, "integrity_denied");
+      request.timestampMillis < (now - policy.maxAgeSeconds) * 1000) throw new IntegrityDenied("timestamp");
+  if (app.appRecognitionVerdict !== "PLAY_RECOGNIZED") throw new IntegrityDenied("recognition");
+  if (app.packageName !== PACKAGE) throw new IntegrityDenied("app_package");
+  if (reportCertificates) {
+    const received = new Set((app.certificateSha256Digest ?? []).map(normalizeDigest));
+    reportCertificates({
+      receivedCount: received.size,
+      configuredCount: certificates.size,
+      matchedCount: [...received].filter(cert => certificates.has(cert)).length,
+    });
+  }
+  if (!app.certificateSha256Digest?.length ||
+      !app.certificateSha256Digest.every(cert => certificates.has(normalizeDigest(cert)))) {
+    throw new IntegrityDenied("certificate");
+  }
+  if (!Number.isSafeInteger(app.versionCode) || app.versionCode! < policy.minimumVersion) throw new IntegrityDenied("version");
+  if (account.appLicensingVerdict !== "LICENSED") throw new IntegrityDenied("license");
+  if (policy.requireDeviceIntegrity && !device?.deviceRecognitionVerdict?.includes("MEETS_DEVICE_INTEGRITY")) {
+    throw new IntegrityDenied("device");
   }
 }
 
@@ -60,19 +84,29 @@ export class GoogleIntegrity {
 
   constructor(secret: string, private readonly policy: IntegrityPolicy,
     private readonly now: () => number, private readonly fetcher: typeof fetch = fetch,
-    private readonly timeout = 2200, private readonly logUnavailable = false) {
+    private readonly timeout = 2200, private readonly diagnostics = false) {
     this.oauth = new GoogleOAuth(secret, "https://www.googleapis.com/auth/playintegrity", fetcher, timeout);
   }
 
-  async verify(token: string | undefined, expected: string) {
+  async verify(token: string | undefined, expected: string, requestId?: string) {
+    const progress = (stage: "oauth" | "decode" | "verdict", outcome: "start" | "ok", upstreamStatus?: number) => {
+      if (this.diagnostics) console.info(JSON.stringify({ event: "play_integrity_progress", requestId, stage, outcome, upstreamStatus }));
+    };
     if (!token || token.length > 12000 || !/^[A-Za-z0-9._~=-]+$/.test(token)) {
+      if (this.diagnostics) console.warn(JSON.stringify({
+        event: "play_integrity_denied", requestId, stage: "token", reason: token ? "malformed" : "missing",
+      }));
       throw new ApiError(403, "integrity_required");
     }
     let stage: "oauth" | "decode" | "parse" = "oauth";
+    let failure: "oauth_local" | "decode_local" | "http" | "response_body" | "schema" = "oauth_local";
     let upstreamStatus: number | undefined;
     try {
+      progress("oauth", "start");
       const bearer = await this.oauth.authorize();
+      progress("oauth", "ok");
       stage = "decode";
+      failure = "decode_local";
       const response = await boundedFetch(this.fetcher,
         `https://playintegrity.googleapis.com/v1/${PACKAGE}:decodeIntegrityToken`,
         {
@@ -82,19 +116,30 @@ export class GoogleIntegrity {
         }, false, this.timeout);
       upstreamStatus = response.status;
       if (!response.ok) {
+        failure = "http";
         if (response.status === 401) this.oauth.invalidate();
         await response.body?.cancel();
-        if (response.status === 400) throw new ApiError(403, "integrity_denied");
+        if (response.status === 400) throw new IntegrityDenied("decode_rejected");
         throw new Error("decode_failed");
       }
+      progress("decode", "ok", upstreamStatus);
       stage = "parse";
+      failure = "response_body";
       const input: unknown = await response.json();
-      evaluateIntegrity(input, expected, this.now(), this.policy);
+      failure = "schema";
+      evaluateIntegrity(input, expected, this.now(), this.policy, this.diagnostics
+        ? counts => console.info(JSON.stringify({ event: "play_integrity_certificates", requestId, ...counts }))
+        : undefined);
+      progress("verdict", "ok");
     } catch (error) {
-      if (this.logUnavailable && (!(error instanceof ApiError) || error.code === "integrity_unavailable")) {
+      if (this.diagnostics) {
+        const provider = error instanceof GoogleFetchError || error instanceof GoogleOAuthResponseError;
+        const denied = error instanceof IntegrityDenied;
+        const reason = provider || denied ? error.reason : failure;
         console.warn(JSON.stringify({
-          event: "play_integrity_unavailable", stage,
-          upstreamStatus: error instanceof GoogleOAuthResponseError ? error.status : upstreamStatus,
+          event: denied ? "play_integrity_denied" : "play_integrity_unavailable",
+          requestId, stage: denied && stage === "parse" ? "verdict" : stage, reason,
+          upstreamStatus: provider ? error.status : upstreamStatus,
         }));
       }
       if (error instanceof ApiError) throw error;
