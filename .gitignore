@@ -17,7 +17,8 @@ node_modules/
 
 # env
 .env
-.env.production
+.env.*
+*.secrets.json
 .dev.vars
 
 # logs
