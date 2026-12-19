@@ -3,30 +3,101 @@
   "name": "gestiora-api",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-27",
-  "assets": { "binding": "ASSETS", "directory": "./public" },
+  "assets": {
+    "binding": "ASSETS",
+    "directory": "./public"
+  },
   "observability": {
     "enabled": true,
-    "logs": { "enabled": true, "invocation_logs": false },
-    "traces": { "enabled": false }
+    "logs": {
+      "enabled": true,
+      "invocation_logs": false
+    },
+    "traces": {
+      "enabled": false
+    }
   },
   "upload_source_maps": true,
-  "vars": { "APP_ENV": "sandbox", "BILLING_MODE": "disabled", "PREMIUM_DEVICE_LIMIT": "3", "PLAY_INTEGRITY_REQUIRE_DEVICE": "false", "PLAY_INTEGRITY_MIN_VERSION": "1", "PLAY_INTEGRITY_MAX_AGE_SECONDS": "90", "GOOGLE_TIMEOUT_MS": "2200" },
+  "vars": {
+    "APP_ENV": "sandbox",
+    "BILLING_MODE": "disabled",
+    "PREMIUM_DEVICE_LIMIT": "3",
+    "PLAY_INTEGRITY_REQUIRE_DEVICE": "false",
+    "PLAY_INTEGRITY_MIN_VERSION": "1",
+    "PLAY_INTEGRITY_MAX_AGE_SECONDS": "90",
+    "GOOGLE_TIMEOUT_MS": "2200"
+  },
   "d1_databases": [
-    { "binding": "DB", "database_name": "gestiora-api-local", "database_id": "00000000-0000-0000-0000-000000000000" }
+    {
+      "binding": "DB",
+      "database_name": "gestiora-api-local",
+      "database_id": "00000000-0000-0000-0000-000000000000"
+    }
   ],
-  "triggers": { "crons": ["* * * * *"] },
+  "triggers": {
+    "crons": [
+      "* * * * *"
+    ]
+  },
   "env": {
     "sandbox": {
-      "vars": { "APP_ENV": "sandbox", "BILLING_MODE": "disabled", "PREMIUM_DEVICE_LIMIT": "3", "PLAY_INTEGRITY_REQUIRE_DEVICE": "false", "PLAY_INTEGRITY_MIN_VERSION": "1", "PLAY_INTEGRITY_MAX_AGE_SECONDS": "90", "GOOGLE_TIMEOUT_MS": "2200" },
+      "name": "gestiora-api-sandbox",
+      "vars": {
+        "APP_ENV": "sandbox",
+        "BILLING_MODE": "disabled",
+        "PREMIUM_DEVICE_LIMIT": "3",
+        "PLAY_INTEGRITY_REQUIRE_DEVICE": "false",
+        "PLAY_INTEGRITY_MIN_VERSION": "1",
+        "PLAY_INTEGRITY_MAX_AGE_SECONDS": "90",
+        "GOOGLE_TIMEOUT_MS": "2200"
+      },
       "d1_databases": [
-        { "binding": "DB", "database_name": "gestiora-api-sandbox", "database_id": "00000000-0000-0000-0000-000000000000" }
+        {
+          "binding": "DB",
+          "database_name": "gestiora-api-sandbox",
+          "database_id": "00000000-0000-0000-0000-000000000000"
+        }
       ]
     },
     "production": {
-      "vars": { "APP_ENV": "production", "BILLING_MODE": "disabled", "PREMIUM_DEVICE_LIMIT": "3", "PLAY_INTEGRITY_REQUIRE_DEVICE": "false", "PLAY_INTEGRITY_MIN_VERSION": "1", "PLAY_INTEGRITY_MAX_AGE_SECONDS": "90", "GOOGLE_TIMEOUT_MS": "2200" },
+      "name": "gestiora-api-production",
+      "vars": {
+        "APP_ENV": "production",
+        "ENTITLEMENT_ISSUER": "https://api.gestiora.jecsdev.com",
+        "ENTITLEMENT_KID": "gestiora-prod-v1",
+        "PUBSUB_PUSH_EMAIL": "gestiora-rtdn-push@gestiora-production.iam.gserviceaccount.com",
+        "PUBSUB_PUSH_AUDIENCE": "https://api.gestiora.jecsdev.com/v1/billing/google/notifications",
+        "PUBSUB_SUBSCRIPTION": "projects/gestiora-production/subscriptions/gestiora-rtdn-push",
+        "BILLING_MODE": "disabled",
+        "PREMIUM_DEVICE_LIMIT": "3",
+        "PLAY_INTEGRITY_REQUIRE_DEVICE": "false",
+        "PLAY_INTEGRITY_MIN_VERSION": "1",
+        "PLAY_INTEGRITY_MAX_AGE_SECONDS": "90",
+        "GOOGLE_TIMEOUT_MS": "2200"
+      },
       "d1_databases": [
-        { "binding": "DB", "database_name": "gestiora-api-production", "database_id": "00000000-0000-0000-0000-000000000000" }
-      ]
+        {
+          "binding": "DB",
+          "database_name": "gestiora-api-production",
+          "database_id": "00000000-0000-0000-0000-000000000000"
+        }
+      ],
+      "workers_dev": false,
+      "preview_urls": false,
+      "routes": [
+        { "pattern": "api.gestiora.jecsdev.com", "custom_domain": true, "zone_name": "jecsdev.com" }
+      ],
+      "secrets": {
+        "required": [
+          "ENTITLEMENT_PRIVATE_JWK",
+          "PURCHASE_ENCRYPTION_KEY",
+          "IDENTIFIER_HMAC_KEY",
+          "RECOVERY_CODE_KEY",
+          "GOOGLE_PLAY_SERVICE_ACCOUNT_JSON",
+          "PLAY_INTEGRITY_SERVICE_ACCOUNT_JSON",
+          "PLAY_INTEGRITY_CERTIFICATES"
+        ]
+      }
     }
   }
 }
