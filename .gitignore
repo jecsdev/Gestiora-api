@@ -36,3 +36,7 @@ lerna-debug.log*
 .dev.vars*
 !.dev.vars.example
 !.env.example
+
+# Local engineering documentation
+*.[mM][dD]
+docs/PREMIUM_BILLING_INTEGRATION

@@ -2,7 +2,7 @@ openapi: 3.1.0
 info:
   title: Gestiora API
   version: 1.1.0
-  description: All times are NumericDate in seconds. See ANDROID_INTEGRATION.md for request signing.
+  description: All times are NumericDate in seconds.
 servers:
   - url: /
     description: Current Worker origin
