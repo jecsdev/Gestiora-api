@@ -6,7 +6,7 @@ export interface Purchase {
   id: string; sealed_token: string; installation_id: string; linked_id: string | null;
   plan: string | null; test: number; expires_at: number; active: number; checked_at: number;
 }
-export interface Ack { purchase_id: string; deadline: number; attempts: number; lease?: string }
+export interface Ack { purchase_id: string; deadline: number; next_at: number; attempts: number; lease?: string }
 export interface Notification { id: string; purchase_id: string; sealed_token: string; attempts: number; lease?: string }
 import type { NoticeContext } from "../../application/premium";
 export interface Review { code_hash: string; expires_at: number }
@@ -96,14 +96,17 @@ export class D1Store {
   }
 
   async savePurchase(p: Purchase, lease: string, deadline: number | null, ownerLease?: string) {
+    // The restore batch can detach an unpurchased checkout while Google is responding.
+    const attached = this.phase2 ? "AND NOT EXISTS (SELECT 1 FROM provisional_holders WHERE anchor = ? AND detached = 1)" : "";
     const guard = this.sql(`INSERT INTO purchases
       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM purchase_locks WHERE id = ? AND lease = ?)
       AND (? IS NULL OR EXISTS (SELECT 1 FROM purchase_locks WHERE id = ? AND lease = ?))
       AND NOT EXISTS (SELECT 1 FROM purchase_successors WHERE id = ?)
+      ${attached}
       ON CONFLICT (id) DO UPDATE SET linked_id = excluded.linked_id, plan = excluded.plan,
       expires_at = excluded.expires_at, active = excluded.active, checked_at = excluded.checked_at, sealed_token = excluded.sealed_token
       WHERE purchases.installation_id = excluded.installation_id AND purchases.test = excluded.test`,
-      p.id, p.sealed_token, p.installation_id, p.linked_id, p.plan, p.test, p.expires_at, p.active, p.checked_at, p.id, lease, ownerLease ?? null, "owner:" + p.installation_id, ownerLease ?? null, p.id);
+      p.id, p.sealed_token, p.installation_id, p.linked_id, p.plan, p.test, p.expires_at, p.active, p.checked_at, p.id, lease, ownerLease ?? null, "owner:" + p.installation_id, ownerLease ?? null, p.id, ...(this.phase2 ? [p.installation_id] : []));
     const guarded = `EXISTS (SELECT 1 FROM purchase_locks WHERE id = ? AND lease = ?)
       AND (? IS NULL OR EXISTS (SELECT 1 FROM purchase_locks WHERE id = ? AND lease = ?))
       AND NOT EXISTS (SELECT 1 FROM purchase_successors WHERE id = ?)
@@ -111,6 +114,8 @@ export class D1Store {
     const fence = [p.id, lease, ownerLease ?? null, "owner:" + p.installation_id, ownerLease ?? null,
       p.id, p.id, p.installation_id, p.test];
     const jobs = [guard];
+    if (this.phase2) jobs.push(this.sql(`DELETE FROM provisional_holders WHERE anchor = ? AND detached = 0 AND ${guarded}`,
+      p.installation_id, ...fence));
     if (deadline !== null) {
       jobs.push(this.sql(`INSERT INTO acknowledgments (purchase_id, deadline, next_at)
         SELECT ?, ?, ? WHERE ${guarded} AND EXISTS (SELECT 1 FROM purchases WHERE id = ? AND active = 1)
@@ -135,7 +140,13 @@ export class D1Store {
       );
     }
     const results = await this.db.batch(jobs);
-    if (results[0].meta.changes !== 1) throw new ApiError(503, "purchase_busy");
+    if (results[0].meta.changes !== 1) {
+      if (this.phase2 && await this.sql("SELECT 1 FROM provisional_holders WHERE anchor = ? AND detached = 1", p.installation_id).first()) {
+        console.warn(JSON.stringify({ event: "detached_checkout_review" }));
+        throw new ApiError(409, "purchase_binding");
+      }
+      throw new ApiError(503, "purchase_busy");
+    }
   }
 
   ack(id: string) {
@@ -149,7 +160,7 @@ export class D1Store {
 
   dueAcks(now: number, test = false) {
     if (this.phase2) return this.sql(`SELECT a.* FROM acknowledgments a JOIN purchases p ON p.id = a.purchase_id
-      WHERE a.next_at <= ? AND a.lease_until <= ? AND p.test = ? ORDER BY a.deadline, a.next_at LIMIT 1`,
+      WHERE a.next_at <= ? AND a.lease_until <= ? AND p.test = ? ORDER BY a.next_at, a.deadline, a.purchase_id LIMIT 1`,
     now, now, Number(test)).all<Ack>();
     return this.sql("SELECT * FROM acknowledgments WHERE next_at <= ? ORDER BY next_at, rowid LIMIT 2", now).all<Ack>();
   }
@@ -213,13 +224,37 @@ export class D1Store {
 
   async entitlement(id: string, installation: string, purchase: string | null, review: string | null, expiry: number, now: number) {
     const owner = this.phase2 ? `installation_id IN (SELECT h.anchor FROM premium_holders h JOIN premium_devices d
-      ON d.holder_id = h.id WHERE d.installation_id = ? AND d.revoked_at IS NULL)` : "installation_id = ?";
+      ON d.holder_id = h.id WHERE d.installation_id = ? AND d.revoked_at IS NULL
+        AND (d.access_purchase IS NULL OR d.access_purchase = purchases.id))` : "installation_id = ?";
     const result = await this.sql(`INSERT INTO entitlements (id, installation_id, purchase_id, review_code, expires_at)
       SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM purchases WHERE id = ? AND ${owner} AND active = 1 AND expires_at >= ?)
       OR EXISTS (SELECT 1 FROM reviews r JOIN review_codes c USING (code_hash)
         WHERE r.installation_id = ? AND r.code_hash = ? AND c.revoked_at IS NULL AND r.expires_at > ? AND c.expires_at >= ?)`,
       id, installation, purchase, review, expiry, purchase, installation, expiry, installation, review, now, expiry).run();
     if (result.meta.changes !== 1) throw new ApiError(503, "entitlement_changed");
+    if (this.phase2 && purchase) await this.observeActivation(installation, now);
+  }
+
+  // Independent of authorization. Count each key once, even across concurrent retries.
+  private async observeActivation(installation: string, now: number) {
+    try {
+      const [marked, recent] = await this.db.batch<{ first_activation_at: number }>([
+        this.sql(`UPDATE premium_devices SET first_activation_at = ?
+          WHERE installation_id = ? AND first_activation_at IS NULL AND revoked_at IS NULL`, now, installation),
+        this.sql(`SELECT first_activation_at FROM premium_devices
+          WHERE holder_id = (SELECT holder_id FROM premium_devices WHERE installation_id = ?)
+          AND first_activation_at > ? ORDER BY first_activation_at DESC LIMIT 21`, installation, now - 86400),
+      ]);
+      if (!marked.meta.changes) return;
+      // One extra row distinguishes crossing the threshold from staying above it.
+      for (const [threshold, windowSeconds] of [[5, 86400], [20, 3600]] as const) {
+        if (recent.results.filter(row => row.first_activation_at > now - windowSeconds).length === threshold) {
+          console.warn(JSON.stringify({ event: "premium_activation_spike", mode: "observe", threshold, windowSeconds }));
+        }
+      }
+    } catch {
+      console.warn(JSON.stringify({ event: "premium_activation_observation_failed" }));
+    }
   }
 
   async backlog(now: number) {

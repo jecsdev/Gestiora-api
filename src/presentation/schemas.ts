@@ -12,7 +12,7 @@ const register = z.strictObject({ v: version, action: z.literal("register"), pub
 export const registration = z.discriminatedUnion("action", [challenge, register, register.extend({ action: z.literal("register_review") })]);
 const token = z.string().min(1).max(2048).regex(/^[!-~]+$/);
 export const verify = z.strictObject({
-  v: version, productId: z.string().min(1).max(128), purchaseToken: token,
+  v: version, productId: z.string().min(1).max(128), purchaseToken: token, autoRestore: z.boolean().optional(),
 });
 export const refresh = z.strictObject({ v: version });
 export const review = z.strictObject({ v: version, code: z.string().min(24).max(128).regex(/^[A-Za-z0-9_-]+$/) });

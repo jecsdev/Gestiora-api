@@ -61,39 +61,55 @@ const verified = (entitlement: string, expiresAt: number) =>
 const rejected = (code: string) => ({ v: 1, result: "Rejected", code } as const);
 const retryIn = (attempts: number) => Math.min(3600, 60 * 2 ** Math.min(attempts, 6));
 
+const ackDelay = (attempts: number, remaining: number) => remaining <= 0
+  ? Math.max(120, retryIn(attempts))
+  : Math.min(retryIn(attempts), Math.max(15, Math.floor(remaining / 4)));
+
 export class PremiumService {
   constructor(
     private readonly db: Store,
     private readonly play: PlayBilling,
     private readonly protect: Protection,
     private readonly signer: { issue(grant: Grant, now: number): Promise<{ id: string; expiry: number; token: string }> },
-    private readonly billingMode: "disabled" | "license_test" | "commercial",
+    private readonly billingMode: "disabled" | "license_test" | "commercial" | "sales_paused",
     private readonly now: () => number,
-    private readonly access?: { holderForDevice(id: string): Promise<{ anchor: string } | null> },
+    private readonly access?: {
+      holderForDevice(id: string): Promise<{ anchor: string; access_purchase: string | null } | null>;
+      grantAccess(target: string, anchor: string, purchase: string, now: number): Promise<boolean>;
+    },
   ) {}
 
-  async verify(installation: Installation, product: string, token: string) {
+  async verify(installation: Installation, product: string, token: string, autoRestore = false) {
     this.requireBilling();
     if (product !== PRODUCT) return rejected("product_or_plan");
-    const owner = await this.commercialOwner(installation);
-    if (!owner) return rejected("purchase_binding");
-    const outcome = await this.reconcile(token, owner, !!this.access);
+    const device = await this.access?.holderForDevice(installation.id);
+    const limited = this.access && (!device || device.access_purchase !== null);
+    if (limited && !autoRestore) return rejected("purchase_binding");
+    const owner = this.access ? device && await this.db.installation(device.anchor) : installation;
+    if (device && !owner) return rejected("purchase_binding");
+    const outcome = await this.reconcile(token, owner ?? undefined, !!this.access);
     if (outcome.decision.kind === "Rejected") return rejected(outcome.decision.code);
     if (outcome.decision.kind === "Unavailable" || !outcome.purchase) throw new ApiError(503, "provider_unavailable");
+    if (limited && this.access && !await this.access.grantAccess(
+      installation.id, outcome.purchase.installation_id, outcome.purchase.id, this.now(),
+    )) return rejected("purchase_binding");
     return this.issue(installation, outcome.purchase, null);
   }
 
   async refresh(installation: Installation) {
     let unavailable = false;
-    const owner = this.billingMode === "disabled" ? null : await this.commercialOwner(installation);
+    const device = await this.access?.holderForDevice(installation.id);
+    const owner = this.billingMode === "disabled" ? null :
+      this.access ? device && await this.db.installation(device.anchor) : installation;
     if (owner) {
-      const { results } = await this.db.currentPurchases(owner.id, this.now());
+      const results = device?.access_purchase
+        ? [await this.db.purchase(device.access_purchase)]
+        : (await this.db.currentPurchases(owner.id, this.now())).results;
       for (const purchase of results) {
+        if (!purchase || purchase.installation_id !== owner.id) continue;
         try {
           const token = await this.protect.decrypt(purchase.sealed_token, purchase.id);
-          const owner = await this.commercialOwner(installation);
-    if (!owner) return rejected("purchase_binding");
-    const outcome = await this.reconcile(token, owner, !!this.access);
+          const outcome = await this.reconcile(token, owner, !!this.access);
           if (outcome.decision.kind === "Unavailable") unavailable = true;
           if (outcome.decision.kind === "Verified" && outcome.purchase) return await this.issue(installation, outcome.purchase, null);
         } catch {
@@ -122,6 +138,11 @@ export class PremiumService {
     await this.db.notification(id, purchase, await this.protect.encrypt(token, purchase), this.now(), context);
   }
 
+  requireCheckout() {
+    this.requireBilling();
+    if (this.billingMode === "sales_paused") throw new ApiError(503, "sales_paused");
+  }
+
   requireBilling() {
     if (this.billingMode === "disabled") throw new ApiError(503, "billing_disabled");
   }
@@ -135,12 +156,6 @@ export class PremiumService {
     }, now);
     await this.db.entitlement(signed.id, installation.id, purchase?.id ?? null, review?.code_hash ?? null, signed.expiry, now);
     return verified(signed.token, signed.expiry);
-  }
-
-  private async commercialOwner(installation: Installation) {
-    if (!this.access) return installation;
-    const holder = await this.access.holderForDevice(installation.id);
-    return holder ? this.db.installation(holder.anchor) : null;
   }
 
   async verifyRestore(anchor: string, product: string, token: string) {
@@ -206,7 +221,12 @@ export class PremiumService {
           active: Number(decision.kind === "Verified"), checked_at: now,
         };
         const deadline = decision.kind === "Verified" && decision.needsAck ? subscription.start! + (allowedTest ? 180 : 3 * 86400) : null;
-        await this.db.savePurchase(purchase, lease, deadline, ownerLease);
+        try {
+          await this.db.savePurchase(purchase, lease, deadline, ownerLease);
+        } catch (error) {
+          if (error instanceof ApiError && error.code === "purchase_binding") return denied("purchase_binding");
+          throw error;
+        }
         if (current !== id) await this.db.alias?.(current, id);
         if (acknowledge && deadline !== null && this.access) {
           await this.acknowledgeDurably(id, token, lease);
@@ -249,7 +269,7 @@ export class PremiumService {
       await this.db.doneAck(id, lease);
     } catch {
       const now = this.now();
-      const delay = Math.min(retryIn(job.attempts), Math.max(15, Math.floor((job.deadline - now) / 4)));
+      const delay = ackDelay(job.attempts, job.deadline - now);
       await this.db.retryAck(id, job.attempts, now + delay, lease);
       console.warn(JSON.stringify({ event: "ack_deferred" }));
     }
@@ -271,7 +291,7 @@ export class PremiumService {
               (!this.access && await this.db.ack(ack.purchase_id))) throw new Error("ack_deferred");
         } catch (error) {
           if (error instanceof ApiError && error.code === "purchase_busy") continue;
-          const retry = Math.min(retryIn(ack.attempts), Math.max(15, Math.floor((ack.deadline - now) / 4)));
+          const retry = ackDelay(ack.attempts, ack.deadline - now);
           await this.db.retryAck(ack.purchase_id, ack.attempts, now + retry, undefined, now);
           console.warn(JSON.stringify({ event: "ack_deferred" }));
         }

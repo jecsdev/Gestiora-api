@@ -160,7 +160,8 @@ export function buildApi(resolve: (c: ApiContext) => Services) {
     c.set("action", "verify");
     services.premium.requireBilling();
     const installation = await authenticate(c, services, body.bytes, undefined, true);
-    return c.json(await services.premium.verify(installation, request.productId, request.purchaseToken));
+    return c.json(await services.premium.verify(installation, request.productId, request.purchaseToken,
+      request.autoRestore === true && !!services.integrity));
   });
 
   app.post("/v1/premium/devices", async c => {

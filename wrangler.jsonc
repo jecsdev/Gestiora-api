@@ -21,7 +21,6 @@
   "vars": {
     "APP_ENV": "sandbox",
     "BILLING_MODE": "disabled",
-    "PREMIUM_DEVICE_LIMIT": "3",
     "PLAY_INTEGRITY_REQUIRE_DEVICE": "false",
     "PLAY_INTEGRITY_MIN_VERSION": "1",
     "PLAY_INTEGRITY_MAX_AGE_SECONDS": "90",
@@ -45,7 +44,6 @@
       "vars": {
         "APP_ENV": "sandbox",
         "BILLING_MODE": "disabled",
-        "PREMIUM_DEVICE_LIMIT": "3",
         "PLAY_INTEGRITY_REQUIRE_DEVICE": "false",
         "PLAY_INTEGRITY_MIN_VERSION": "1",
         "PLAY_INTEGRITY_MAX_AGE_SECONDS": "90",
@@ -69,7 +67,6 @@
         "PUBSUB_PUSH_AUDIENCE": "https://api.gestiora.jecsdev.com/v1/billing/google/notifications",
         "PUBSUB_SUBSCRIPTION": "projects/gestiora-production/subscriptions/gestiora-rtdn-push",
         "BILLING_MODE": "disabled",
-        "PREMIUM_DEVICE_LIMIT": "3",
         "PLAY_INTEGRITY_REQUIRE_DEVICE": "false",
         "PLAY_INTEGRITY_MIN_VERSION": "1",
         "PLAY_INTEGRITY_MAX_AGE_SECONDS": "90",
