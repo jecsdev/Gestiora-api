@@ -39,4 +39,5 @@ lerna-debug.log*
 
 # Local engineering documentation
 *.[mM][dD]
+!/AGENTS.md
 docs/PREMIUM_BILLING_INTEGRATION
