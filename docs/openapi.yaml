@@ -49,6 +49,10 @@ paths:
     post:
       operationId: verifyPurchase
       summary: Verify a Google Play subscription
+      description: |
+        With autoRestore and validated Integrity, an unbound installation may receive
+        access to this purchase only. No management, eviction or revival of revoked keys.
+        A full holder or conflicting binding returns Rejected with purchase_binding.
       security: [{ installation: [], nonce: [], signature: [], integrity: [] }]
       requestBody:
         required: true
@@ -63,7 +67,12 @@ paths:
     post:
       operationId: managePremiumDevices
       summary: Prepare checkout or manage authorization and recovery
-      description: Integrity is required for every action except list. Restore requires an independent recovery credential and a current Google Play purchase.
+      description: |
+        Integrity is required for every action except list. Restore requires an independent recovery credential and a current Google Play purchase.
+        A first 503 billing_disabled refuses all device actions before execution. A 503 sales_paused refuses prepare only.
+        A 409 recovery_conflict prevents revoking the last active manager or moving a protected holder.
+        There is no fixed device cap. Activation spikes are monitored without denying access.
+        Restore may replace a never-purchased provisional checkout on the target without inheriting its binding.
       security:
         - { installation: [], nonce: [], signature: [], integrity: [] }
         - { installation: [], nonce: [], signature: [] }
@@ -260,6 +269,7 @@ components:
             required: [installationId, authorizedAt]
             properties:
               installationId: { $ref: '#/components/schemas/Coordinate' }
+              manager: { type: boolean }
               authorizedAt: { $ref: '#/components/schemas/Time' }
       oneOf:
         - required: [playAccountBinding]
@@ -272,6 +282,7 @@ components:
       additionalProperties: false
       required: [v, productId, purchaseToken]
       properties:
+        autoRestore: { type: boolean, default: false }
         v: { const: 1 }
         productId: { type: string, minLength: 1, maxLength: 128 }
         purchaseToken: { type: string, minLength: 1, maxLength: 2048, pattern: '^[!-~]+$' }

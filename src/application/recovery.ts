@@ -7,7 +7,7 @@ export interface Holder { id: string; anchor: string; binding: string }
 type Evidence = { pairing: string } | { digest: string; next: string };
 
 export interface RecoveryPersistence {
-  holderForDevice(installation: string): Promise<Holder | null>;
+  holderForDevice(installation: string): Promise<(Holder & { access_purchase: string | null }) | null>;
   prepare(installation: string, id: string, binding: string, now: number): Promise<Holder>;
   pair(holder: Holder, authorizer: string, target: string, id: string, operation: string, now: number): Promise<{ id: string; expires_at: number }>;
   pairing(id: string, target: string, now: number): Promise<Holder | null>;
@@ -16,8 +16,8 @@ export interface RecoveryPersistence {
   codeIsCurrent(holder: Holder, digest: string): Promise<unknown>;
   changeCode(holder: Holder, installation: string, op: string, fingerprint: string, next: string | null, now: number): Promise<void>;
   attach(holder: Holder, target: string, op: string, fingerprint: string, authorization: Evidence,
-    replace: string | null, purchase: string, limit: number, now: number): Promise<void>;
-  list(holder: Holder): Promise<{ results: { installationId: string; authorizedAt: number }[] }>;
+    replace: string | null, purchase: string, now: number): Promise<void>;
+  list(holder: Holder): Promise<{ results: { installationId: string; authorizedAt: number; manager: number }[] }>;
   revoke(holder: Holder, authorizer: string, target: string, now: number): Promise<void>;
 }
 
@@ -36,21 +36,22 @@ export class RecoveryService {
       random(): string;
       digest(value: string): Promise<string>;
       recoveryCode(value: string): Promise<string>;
-    }, private readonly limit: number) {}
+    }) {}
 
   async execute(device: Installation, request: PremiumRequest, fingerprint: string) {
     this.premium.requireBilling();
     const now = this.now();
     if (request.action === "prepare") {
+      this.premium.requireCheckout();
       const holder = await this.store.prepare(device.id, this.secret.random(), this.secret.random(), now);
       return { v: 1, playAccountBinding: holder.binding };
     }
     if (request.action === "restore") return this.restore(device, request, fingerprint);
     const holder = await this.store.holderForDevice(device.id);
-    if (!holder) throw new ApiError(403, "device_unauthorized");
+    if (!holder || holder.access_purchase !== null) throw new ApiError(403, "device_unauthorized");
     switch (request.action) {
       case "list":
-        return { v: 1, devices: (await this.store.list(holder)).results };
+        return { v: 1, devices: (await this.store.list(holder)).results.map(d => ({ ...d, manager: Boolean(d.manager) })) };
       case "pair": {
         const candidate = await this.secret.recoveryCode("pair:" + this.secret.random());
         const row = await this.store.pair(holder, device.id, request.targetInstallation, candidate, request.operationId, now);
@@ -89,7 +90,7 @@ export class RecoveryService {
     if (!replay) {
       const evidence = authorization.type === "pairing" ? { pairing: authorization.challenge } : { digest: codeDigest!, next: nextDigest! };
       await this.store.attach(holder, device.id, operationId, fingerprint, evidence,
-        replaceInstallation ?? null, purchase.id, this.limit, this.now());
+        replaceInstallation ?? null, purchase.id, this.now());
     }
     if (nextDigest && !await this.store.codeIsCurrent(holder, nextDigest)) throw new ApiError(409, "code_rotated");
     const grant = await this.premium.issue(device, purchase, null);

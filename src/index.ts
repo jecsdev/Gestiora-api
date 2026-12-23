@@ -32,7 +32,6 @@ interface Env {
   PLAY_INTEGRITY_MIN_VERSION?: string;
   PLAY_INTEGRITY_MAX_AGE_SECONDS?: string;
   GOOGLE_TIMEOUT_MS?: string;
-  PREMIUM_DEVICE_LIMIT?: string;
   RECOVERY_CODE_KEY?: string;
   PUBSUB_PUSH_EMAIL?: string;
   PUBSUB_PUSH_AUDIENCE?: string;
@@ -42,7 +41,7 @@ interface Env {
 const key = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 const config = z.object({
   APP_ENV: z.enum(["production", "sandbox"]),
-  BILLING_MODE: z.enum(["disabled", "license_test", "commercial"]),
+  BILLING_MODE: z.enum(["disabled", "license_test", "commercial", "sales_paused"]),
   ENTITLEMENT_ISSUER: z.url().refine(v => v.startsWith("https://")),
   ENTITLEMENT_KID: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
   ENTITLEMENT_PRIVATE_JWK: z.string().min(1),
@@ -66,7 +65,6 @@ const config = z.object({
   PLAY_INTEGRITY_MIN_VERSION: z.coerce.number().int().positive().default(1),
   PLAY_INTEGRITY_MAX_AGE_SECONDS: z.coerce.number().int().min(30).max(120).default(90),
   GOOGLE_TIMEOUT_MS: z.coerce.number().int().min(500).max(5000).default(2200),
-  PREMIUM_DEVICE_LIMIT: z.coerce.number().int().min(1).max(10).default(3),
   RECOVERY_CODE_KEY: key.optional(),
   PUBSUB_PUSH_EMAIL: z.email().optional(),
   PUBSUB_PUSH_AUDIENCE: z.string().min(1).optional(),
@@ -74,7 +72,7 @@ const config = z.object({
 }).refine(e =>
   (e.BILLING_MODE === "disabled" || !!(e.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON && e.PLAY_INTEGRITY_SERVICE_ACCOUNT_JSON && e.PLAY_INTEGRITY_CERTIFICATES && e.RECOVERY_CODE_KEY)) &&
   (e.BILLING_MODE !== "license_test" || e.APP_ENV === "sandbox") &&
-  (e.BILLING_MODE !== "commercial" || (e.APP_ENV === "production" && !!e.PUBSUB_PUSH_EMAIL)) &&
+  ((e.BILLING_MODE !== "commercial" && e.BILLING_MODE !== "sales_paused") || (e.APP_ENV === "production" && !!e.PUBSUB_PUSH_EMAIL)) &&
   !!e.PLAY_INTEGRITY_SERVICE_ACCOUNT_JSON === !!e.PLAY_INTEGRITY_CERTIFICATES &&
   (!e.RECOVERY_CODE_KEY || (e.RECOVERY_CODE_KEY !== e.PURCHASE_ENCRYPTION_KEY && e.RECOVERY_CODE_KEY !== e.IDENTIFIER_HMAC_KEY)) &&
   (e.PURCHASE_ENCRYPTION_KEY !== e.IDENTIFIER_HMAC_KEY) &&
@@ -103,7 +101,7 @@ function compose(env: Env): Services {
       if (!recoveryKey) throw new ApiError(503, "configuration_unavailable");
       return recoveryKey.hash("recovery", value);
     },
-  }, cfg.PREMIUM_DEVICE_LIMIT);
+  });
   const integrity = cfg.PLAY_INTEGRITY_SERVICE_ACCOUNT_JSON && cfg.PLAY_INTEGRITY_CERTIFICATES
     ? new GoogleIntegrity(cfg.PLAY_INTEGRITY_SERVICE_ACCOUNT_JSON, {
       certificates: cfg.PLAY_INTEGRITY_CERTIFICATES.split(","),

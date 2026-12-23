@@ -7,7 +7,6 @@ const inventory = z.array(z.object({ name: z.string(), uuid: z.string() }));
 const productionVars = z.strictObject({
   APP_ENV: z.literal("production"),
   BILLING_MODE: z.literal("disabled"),
-  PREMIUM_DEVICE_LIMIT: z.string(),
   PLAY_INTEGRITY_REQUIRE_DEVICE: z.string(),
   PLAY_INTEGRITY_MIN_VERSION: z.string(),
   PLAY_INTEGRITY_MAX_AGE_SECONDS: z.string(),

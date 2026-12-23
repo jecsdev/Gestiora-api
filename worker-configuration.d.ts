@@ -6,7 +6,6 @@ interface __BaseEnv_CloudflareBindings {
 	ASSETS: Fetcher;
 	APP_ENV: "sandbox" | "production";
 	BILLING_MODE: "disabled";
-	PREMIUM_DEVICE_LIMIT: "3";
 	PLAY_INTEGRITY_REQUIRE_DEVICE: "false";
 	PLAY_INTEGRITY_MIN_VERSION: "1";
 	PLAY_INTEGRITY_MAX_AGE_SECONDS: "90";
@@ -33,7 +32,6 @@ declare namespace Cloudflare {
 		ASSETS: Fetcher;
 		APP_ENV: "sandbox";
 		BILLING_MODE: "disabled";
-		PREMIUM_DEVICE_LIMIT: "3";
 		PLAY_INTEGRITY_REQUIRE_DEVICE: "false";
 		PLAY_INTEGRITY_MIN_VERSION: "1";
 		PLAY_INTEGRITY_MAX_AGE_SECONDS: "90";
@@ -49,7 +47,6 @@ declare namespace Cloudflare {
 		PUBSUB_PUSH_AUDIENCE: "https://api.gestiora.jecsdev.com/v1/billing/google/notifications";
 		PUBSUB_SUBSCRIPTION: "projects/gestiora-production/subscriptions/gestiora-rtdn-push";
 		BILLING_MODE: "disabled";
-		PREMIUM_DEVICE_LIMIT: "3";
 		PLAY_INTEGRITY_REQUIRE_DEVICE: "false";
 		PLAY_INTEGRITY_MIN_VERSION: "1";
 		PLAY_INTEGRITY_MAX_AGE_SECONDS: "90";
@@ -69,7 +66,7 @@ type StringifyValues<EnvType extends Record<string, unknown>> = {
 	[Binding in keyof EnvType]: EnvType[Binding] extends string ? EnvType[Binding] : string;
 };
 declare namespace NodeJS {
-	interface ProcessEnv extends StringifyValues<Pick<Cloudflare.Env, "APP_ENV" | "BILLING_MODE" | "PREMIUM_DEVICE_LIMIT" | "PLAY_INTEGRITY_REQUIRE_DEVICE" | "PLAY_INTEGRITY_MIN_VERSION" | "PLAY_INTEGRITY_MAX_AGE_SECONDS" | "GOOGLE_TIMEOUT_MS" | "ENTITLEMENT_ISSUER" | "ENTITLEMENT_KID" | "PUBSUB_PUSH_EMAIL" | "PUBSUB_PUSH_AUDIENCE" | "PUBSUB_SUBSCRIPTION" | "ENTITLEMENT_PRIVATE_JWK" | "PURCHASE_ENCRYPTION_KEY" | "IDENTIFIER_HMAC_KEY" | "RECOVERY_CODE_KEY" | "GOOGLE_PLAY_SERVICE_ACCOUNT_JSON" | "PLAY_INTEGRITY_SERVICE_ACCOUNT_JSON" | "PLAY_INTEGRITY_CERTIFICATES">> {}
+	interface ProcessEnv extends StringifyValues<Pick<Cloudflare.Env, "APP_ENV" | "BILLING_MODE" | "PLAY_INTEGRITY_REQUIRE_DEVICE" | "PLAY_INTEGRITY_MIN_VERSION" | "PLAY_INTEGRITY_MAX_AGE_SECONDS" | "GOOGLE_TIMEOUT_MS" | "ENTITLEMENT_ISSUER" | "ENTITLEMENT_KID" | "PUBSUB_PUSH_EMAIL" | "PUBSUB_PUSH_AUDIENCE" | "PUBSUB_SUBSCRIPTION" | "ENTITLEMENT_PRIVATE_JWK" | "PURCHASE_ENCRYPTION_KEY" | "IDENTIFIER_HMAC_KEY" | "RECOVERY_CODE_KEY" | "GOOGLE_PLAY_SERVICE_ACCOUNT_JSON" | "PLAY_INTEGRITY_SERVICE_ACCOUNT_JSON" | "PLAY_INTEGRITY_CERTIFICATES">> {}
 }
 declare module "*.txt" {
 	const value: string;

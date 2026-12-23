@@ -31,7 +31,7 @@ const subscription = "projects/fixture/subscriptions/gestiora";
 
 beforeAll(async () => {
   proxy = await getPlatformProxy({ persist: false, remoteBindings: false, envFiles: [] });
-  for (const file of ["0001_premium", "0002_premium_recovery", "0003_billing_jobs"]) {
+  for (const file of ["0001_premium", "0002_premium_recovery", "0003_billing_jobs", "0004_provisional_holders", "0005_automatic_restore"]) {
     const migration = await readFile("migrations/" + file + ".sql", "utf8");
     await proxy.env.DB.batch(migration.split(";").map(v => v.trim()).filter(Boolean).map(v => proxy.env.DB.prepare(v)));
   }
@@ -209,16 +209,16 @@ it("bounds bodies, applies atomic rate limits and keeps health independent", asy
   await expect(store.limit("fixture", now, 1)).rejects.toMatchObject({ status: 429 });
 });
 
-function phase2(protect = protection) {
+function phase2(protect = protection, mode: "commercial" | "sales_paused" = "commercial") {
   const phaseStore = new D1Store(proxy.env.DB, true);
   const recoveryStore = new RecoveryStore(proxy.env.DB);
   const checkIntegrity = vi.fn(async (token: string | undefined, expected: string) => {
     if (token !== expected) throw new ApiError(403, "integrity_denied");
   });
-  const premium = new PremiumService(phaseStore, { get, acknowledge: ack }, protect, signer, "commercial", clock, recoveryStore);
+  const premium = new PremiumService(phaseStore, { get, acknowledge: ack }, protect, signer, mode, clock, recoveryStore);
   const recovery = new RecoveryService(recoveryStore, premium, clock, {
     random: randomId, digest, recoveryCode: value => protection.hash("test-recovery", value),
-  }, 3);
+  });
   const app = buildApi(() => ({
     store: phaseStore, premium, protection: protect, now: clock, subscription, recovery, integrity: { verify: checkIntegrity },
     verifyPush: async value => { if (value !== "Bearer fixture") throw new ApiError(401, "push_unauthorized"); },
@@ -281,7 +281,75 @@ it("does not prepare a commercial holder at registration and requires bound Inte
   expect(checkIntegrity).toHaveBeenCalledTimes(checks);
 });
 
-it("restores through an authorized device, enforces the limit and transfers a slot", { timeout: 20_000 }, async () => {
+it("observes distinct commercial activations without blocking or logging identifiers", { timeout: 30000 }, async () => {
+  const { app, phaseStore } = phase2();
+  const owner = await client(app, "192.0.2.91");
+  const token = "fixture-observe";
+  provider.set(token, newPurchase(await prepare(owner)));
+  await verify(owner.post, token);
+  const db = proxy.env.DB;
+  const purchase = await db.prepare("SELECT id FROM purchases WHERE installation_id = ?").bind(owner.id).first<string>("id");
+  const access = new RecoveryStore(db);
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const activate = async (time: number) => {
+      const key = randomId();
+      await db.prepare("INSERT INTO installations (id,x,y,play_owner,created_at,seen_at) VALUES (?, 'x','y',?,?,?)")
+        .bind(key, randomId(), time, time).run();
+      expect(await access.grantAccess(key, owner.id, purchase!, time)).toBe(true);
+      const issue = () => phaseStore.entitlement(randomId(), key, purchase, null, time + 60, time);
+      await Promise.all([issue(), issue()]);
+    };
+    for (let i = 0; i < 20; i++) await activate(now);
+    expect(warn.mock.calls).toEqual([
+      [JSON.stringify({ event: "premium_activation_spike", mode: "observe", threshold: 5, windowSeconds: 86400 })],
+      [JSON.stringify({ event: "premium_activation_spike", mode: "observe", threshold: 20, windowSeconds: 3600 })],
+    ]);
+    for (let i = 0; i < 5; i++) await activate(now + 86400);
+    expect(warn.mock.calls).toHaveLength(3);
+    expect(warn.mock.calls[2]).toEqual(warn.mock.calls[0]);
+  } finally {
+    warn.mockRestore();
+  }
+});
+
+it("restores access only, allows a fourth installation, authorizes promotion and respects revocation", { timeout: 20_000 }, async () => {
+  const { app } = phase2();
+  const [owner, phone, tablet, extra] = await Promise.all([81, 82, 83, 84].map(i => client(app, "192.0.2." + i)));
+  const token = "fixture-auto";
+  const binding = await prepare(owner);
+  provider.set(token, newPurchase(binding));
+  await verify(owner.post, token);
+  const auto = async (device: TestDevice, purchaseToken = token) => shape(await (await device.post(
+    "/v1/billing/google/verify", { productId: PRODUCT, purchaseToken, autoRestore: true })).json());
+  expect((await auto(phone)).result).toBe("Verified");
+  expect((await auto(phone)).result).toBe("Verified");
+  expect(await (await phone.post(refresh, {})).json()).toMatchObject({ result: "Verified" });
+  for (const [action, args] of [
+    ["prepare", {}], ["list", {}], ["pair", { targetInstallation: extra.id, operationId: randomId() }],
+    ["rotate_code", { operationId: randomId() }], ["revoke_code", { operationId: randomId() }],
+    ["revoke_device", { targetInstallation: owner.id }],
+  ] as const) expect((await command(phone, action, args)).status).toBe(403);
+  expect((await auto(tablet)).result).toBe("Verified");
+  expect((await auto(extra)).result).toBe("Verified");
+  expect((await command(owner, "revoke_device", { targetInstallation: owner.id })).status).toBe(409);
+  expect(await (await command(owner, "list")).json()).toMatchObject({ devices: expect.arrayContaining([
+    { installationId: phone.id, authorizedAt: now, manager: false },
+    { installationId: owner.id, authorizedAt: now, manager: true },
+  ]) });
+  expect((await command(phone, "restore", { operationId: randomId(), purchaseToken: token,
+    authorization: { type: "code", code: await codeFor(owner) } })).status).toBe(200);
+  expect((await command(phone, "revoke_device", { targetInstallation: tablet.id })).status).toBe(200);
+  expect((await auto(tablet)).code).toBe("purchase_binding");
+  expect((await auto(extra)).result).toBe("Verified");
+  provider.get(token)!.state = "EXPIRED";
+  provider.set("fixture-next-auto", newPurchase(binding));
+  await verify(owner.post, "fixture-next-auto");
+  expect(await (await extra.post(refresh, {})).json()).toMatchObject({ code: "no_entitlement" });
+  expect((await auto(extra, "fixture-next-auto")).result).toBe("Verified");
+});
+
+it("restores through an authorized device, allows a fourth device and optionally replaces another", { timeout: 20_000 }, async () => {
   const { app } = phase2();
   const first = await client(app, "192.0.2.21");
   const second = await client(app, "192.0.2.22");
@@ -305,8 +373,8 @@ it("restores through an authorized device, enforces the limit and transfers a sl
   expect((await command(second, "restore", { ...secondRequest, operationId: randomId() })).status).toBe(403);
   expect(shape(await (await command(third, "restore", await pairing(third))).json()).result).toBe("Verified");
   const fourthRequest = await pairing(fourth);
-  expect((await command(fourth, "restore", fourthRequest)).status).toBe(409);
-  const response = await command(fourth, "restore", { ...fourthRequest, replaceInstallation: second.id });
+  expect((await command(fourth, "restore", fourthRequest)).status).toBe(200);
+  const response = await command(fourth, "restore", { ...await pairing(fourth), replaceInstallation: second.id });
   expect(shape(await response.json()).result).toBe("Verified");
   expect(shape(await (await second.post(refresh, {})).json()).code).toBe("no_entitlement");
   expect(shape(await (await fourth.post(refresh, {})).json()).result).toBe("Verified");
@@ -466,4 +534,114 @@ it("fences job and purchase mutations when the holder lease is stale", async () 
     .rejects.toMatchObject({ code: "purchase_busy" });
   expect((await phaseStore.purchase(id))?.active).toBe(1);
   expect((await phaseStore.ack(id))?.attempts).toBe(1);
+  await phaseStore.doneAck(id);
+});
+
+it("keeps an active device even on concurrent cross-revocations", { timeout: 20_000 }, async () => {
+  const { app } = phase2();
+  const a = await client(app, "192.0.2.61");
+  const b = await client(app, "192.0.2.62");
+  const token = "fixture-revoke-last";
+  provider.set(token, newPurchase(await prepare(a)));
+  await verify(a.post, token);
+  const revoke = (from: TestDevice, target: TestDevice) => command(from, "revoke_device", { targetInstallation: target.id });
+  expect((await revoke(a, a)).status).toBe(409);
+  expect((await command(b, "restore", { operationId: randomId(), purchaseToken: token,
+    authorization: { type: "code", code: await codeFor(a) } })).status).toBe(200);
+  const results = await Promise.all([revoke(a, b), revoke(b, a)]);
+  expect(results.filter(r => r.status === 200)).toHaveLength(1);
+  const survivor = results[0].status === 200 ? a : b;
+  expect((await revoke(survivor, survivor)).status).toBe(409);
+  expect(shape(await (await survivor.post(refresh, {})).json()).result).toBe("Verified");
+});
+
+it("recovers over a canceled checkout without attaching a late charge to the new owner", { timeout: 20_000 }, async () => {
+  const { app, premium } = phase2();
+  const a = await client(app, "192.0.2.63");
+  const b = await client(app, "192.0.2.64");
+  const binding = await prepare(a);
+  const abandoned = await prepare(b);
+  const token = "fixture-existing-holder";
+  provider.set(token, newPurchase(binding));
+  await verify(a.post, token);
+  const request = { operationId: randomId(), purchaseToken: token, authorization: { type: "code", code: await codeFor(a) } };
+  expect((await command(b, "restore", request)).status).toBe(200);
+  expect((await command(b, "restore", request)).status).toBe(200);
+  expect(await prepare(b)).toBe(binding);
+  const late = "fixture-abandoned-checkout";
+  provider.set(late, newPurchase(abandoned));
+  await premium.queueNotification("98781", late);
+  await premium.scheduled();
+  expect(provider.get(late)?.acknowledged).toBe(false);
+  expect(await proxy.env.DB.prepare("SELECT resolution FROM notifications WHERE id = '98781'").first())
+    .toMatchObject({ resolution: "purchase_binding" });
+  expect(shape(await (await verify(b.post, late)).json()).code).toBe("purchase_binding");
+});
+
+it("keeps paid and historically ambiguous holders isolated", { timeout: 20_000 }, async () => {
+  const { app } = phase2();
+  const a = await client(app, "192.0.2.65");
+  const b = await client(app, "192.0.2.66");
+  const token = "fixture-existing-a";
+  provider.set(token, newPurchase(await prepare(a)));
+  provider.set("fixture-existing-b", newPurchase(await prepare(b)));
+  await verify(a.post, token);
+  await verify(b.post, "fixture-existing-b");
+  expect(await proxy.env.DB.prepare("SELECT 1 FROM provisional_holders WHERE anchor = ?").bind(b.id).first()).toBeNull();
+  const request = { operationId: randomId(), purchaseToken: token, authorization: { type: "code", code: await codeFor(a) } };
+  expect((await command(b, "restore", request)).status).toBe(409);
+  const legacy = await client(app, "192.0.2.67");
+  await prepare(legacy);
+  await proxy.env.DB.prepare("DELETE FROM provisional_holders WHERE anchor = ?").bind(legacy.id).run();
+  await prepare(legacy);
+  expect((await command(legacy, "restore", request)).status).toBe(409);
+});
+
+it("pauses only prepare and still handles in-flight sales, recovery and notifications", { timeout: 20_000 }, async () => {
+  const { app, premium, phaseStore } = phase2(protection, "sales_paused");
+  const a = await client(app, "192.0.2.68");
+  expect(await (await command(a, "prepare")).json()).toMatchObject({ code: "sales_paused" });
+  const recovery = new RecoveryStore(proxy.env.DB);
+  expect(await recovery.holderForDevice(a.id)).toBeNull();
+  const holder = await recovery.prepare(a.id, randomId(), randomId(), now);
+  const token = "fixture-inflight";
+  provider.set(token, newPurchase(holder.binding));
+  ack.mockRejectedValueOnce(new Error("transient"));
+  expect(shape(await (await verify(a.post, token)).json()).result).toBe("Verified");
+  expect(provider.get(token)?.acknowledged).toBe(false);
+  now += 60;
+  await premium.scheduled();
+  expect(provider.get(token)?.acknowledged).toBe(true);
+  expect(shape(await (await a.post(refresh, {})).json()).result).toBe("Verified");
+  const b = await client(app, "192.0.2.69");
+  expect((await command(b, "restore", { operationId: randomId(), purchaseToken: token,
+    authorization: { type: "code", code: await codeFor(a) } })).status).toBe(200);
+  provider.set("fixture-paused-rtdn", newPurchase(holder.binding));
+  await premium.queueNotification("98782", "fixture-paused-rtdn");
+  await premium.scheduled();
+  expect(provider.get("fixture-paused-rtdn")?.acknowledged).toBe(true);
+  expect(await phaseStore.ack(await protection.hash("purchase", token))).toBeNull();
+});
+
+it("does not let a failing expired ack monopolize the next cron tick", { timeout: 20_000 }, async () => {
+  const { app, premium, phaseStore } = phase2();
+  const device = await client(app, "192.0.2.70");
+  const binding = await prepare(device);
+  const bad = "fixture-expired-ack";
+  const good = "fixture-healthy-ack";
+  for (const token of [bad, good]) {
+    provider.set(token, newPurchase(binding));
+    ack.mockRejectedValueOnce(new Error("offline"));
+    await verify(device.post, token);
+  }
+  const id = await protection.hash("purchase", bad);
+  await proxy.env.DB.prepare("UPDATE acknowledgments SET deadline = ?, next_at = ? WHERE purchase_id = ?")
+    .bind(now - 60, now - 10, id).run();
+  get.mockRejectedValueOnce(new Error("offline"));
+  await premium.scheduled();
+  expect((await phaseStore.ack(id))!.next_at).toBeGreaterThan(now + 60);
+  now += 60;
+  await premium.scheduled();
+  expect(provider.get(good)?.acknowledged).toBe(true);
+  expect(provider.get(bad)?.acknowledged).toBe(false);
 });
